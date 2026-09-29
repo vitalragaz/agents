@@ -77,6 +77,13 @@ def legacy_chat_capture_enabled() -> bool:
     return _capture_content and _capture_system_instructions and _max_input_messages == 0
 
 
+def record_session_transcript(span: trace.Span, chat_ctx: ChatContext) -> None:
+    """Export the session's chronological conversation as the workflow result."""
+    if not _capture_content or not span.is_recording():
+        return
+    set_content_attributes(span, output_messages=to_input_messages(chat_ctx))
+
+
 class _ContentFilteringSpanProcessor(SpanProcessor):
     """Apply capture controls before PII filtering can stash content for Cloud export."""
 
