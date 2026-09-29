@@ -3,10 +3,11 @@ from __future__ import annotations
 import contextvars
 import json
 import os
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from opentelemetry import trace
+from opentelemetry.sdk.trace import Event, ReadableSpan, SpanProcessor
 from opentelemetry.util.types import AttributeValue
 
 from . import trace_types
@@ -33,6 +34,8 @@ _capture_content: bool = (
     os.environ.get("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "").strip().lower()
     not in _FALSY
 )
+_capture_system_instructions = True
+_max_input_messages = 0
 
 
 def set_capture_content(enabled: bool) -> None:
@@ -44,6 +47,107 @@ def set_capture_content(enabled: bool) -> None:
 
 def capture_content_enabled() -> bool:
     return _capture_content
+
+
+def set_capture_system_instructions(enabled: bool) -> None:
+    """Set process-wide prompt capture (default: enabled).
+
+    When disabled, exports omit system instructions and legacy full-chat payloads.
+    Configure before starting sessions. Model requests are unchanged.
+    """
+    global _capture_system_instructions
+    _capture_system_instructions = enabled
+
+
+def set_max_input_messages(count: int) -> None:
+    """Keep the newest ``count`` exported GenAI input messages; zero means unlimited.
+
+    Full capture is the default. A positive limit omits legacy full-chat payloads
+    and reports omitted messages in ``lk.gen_ai.input.messages_dropped``. It can
+    separate tool results from their calls. Model requests are unchanged.
+    Configure this process-wide setting before starting sessions.
+    """
+    if not isinstance(count, int) or count < 0:
+        raise ValueError("count must be a non-negative integer")
+    global _max_input_messages
+    _max_input_messages = count
+
+
+def legacy_chat_capture_enabled() -> bool:
+    return _capture_content and _capture_system_instructions and _max_input_messages == 0
+
+
+class _ContentFilteringSpanProcessor(SpanProcessor):
+    """Apply capture controls before PII filtering can stash content for Cloud export."""
+
+    def on_end(self, span: ReadableSpan) -> None:
+        if legacy_chat_capture_enabled():
+            return
+        from . import pii
+
+        span._attributes = self._filter_attributes(span.attributes)
+        # Deprecated content events cannot represent a bounded conversation reliably.
+        span._events = tuple(
+            Event(
+                name=event.name,
+                attributes=self._filter_attributes(event.attributes),
+                timestamp=event.timestamp,
+            )
+            for event in span.events
+            if event.name not in pii.PII_EVENT_NAMES
+        )
+
+    @staticmethod
+    def _filter_attributes(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
+        from . import pii
+
+        attributes = dict(attributes or {})
+        attributes.pop(trace_types.ATTR_CHAT_CTX, None)
+        if not _capture_system_instructions:
+            attributes.pop(trace_types.ATTR_GEN_AI_SYSTEM_INSTRUCTIONS, None)
+            attributes.pop(trace_types.ATTR_INSTRUCTIONS, None)
+        if not _capture_content:
+            legacy_content = {
+                trace_types.ATTR_INSTRUCTIONS,
+                trace_types.ATTR_USER_INPUT,
+                trace_types.ATTR_USER_TRANSCRIPT,
+                trace_types.ATTR_RESPONSE_TEXT,
+                trace_types.ATTR_RESPONSE_FUNCTION_CALLS,
+                trace_types.ATTR_FUNCTION_TOOL_ARGS,
+                trace_types.ATTR_FUNCTION_TOOL_OUTPUT,
+                trace_types.ATTR_TTS_INPUT_TEXT,
+            }
+            attributes = {
+                key: value
+                for key, value in attributes.items()
+                if key not in legacy_content
+                and key not in pii.GEN_AI_PII_ATTRIBUTES
+                and not key.startswith(trace_types.ATTR_GEN_AI_PROMPT_VARIABLE)
+            }
+        elif _max_input_messages and (
+            raw := attributes.get(trace_types.ATTR_GEN_AI_INPUT_MESSAGES)
+        ):
+            try:
+                messages = json.loads(raw) if isinstance(raw, str) else None
+            except (ValueError, TypeError):
+                messages = None
+            if isinstance(messages, list):
+                _set_input_messages(attributes, messages)
+            else:
+                # An unparseable payload must not bypass an explicit export limit.
+                attributes.pop(trace_types.ATTR_GEN_AI_INPUT_MESSAGES, None)
+        return attributes
+
+
+def _set_input_messages(attrs: dict[str, Any], messages: list[dict[str, Any]]) -> None:
+    if _max_input_messages and len(messages) > _max_input_messages:
+        dropped = len(messages) - _max_input_messages
+        previous = attrs.get(trace_types.ATTR_GEN_AI_INPUT_MESSAGES_DROPPED, 0)
+        attrs[trace_types.ATTR_GEN_AI_INPUT_MESSAGES_DROPPED] = dropped + (
+            previous if isinstance(previous, int) else 0
+        )
+        messages = messages[-_max_input_messages:]
+    attrs[trace_types.ATTR_GEN_AI_INPUT_MESSAGES] = _json(messages)
 
 
 # A custom `llm_node` may do the inference itself — returning a plain str, streaming its
@@ -305,10 +409,10 @@ def set_content_attributes(
         return
 
     attrs: dict[str, AttributeValue] = {}
-    if system_instructions:
+    if system_instructions and _capture_system_instructions:
         attrs[trace_types.ATTR_GEN_AI_SYSTEM_INSTRUCTIONS] = _json(system_instructions)
     if input_messages:
-        attrs[trace_types.ATTR_GEN_AI_INPUT_MESSAGES] = _json(input_messages)
+        _set_input_messages(attrs, input_messages)
     if output_messages:
         attrs[trace_types.ATTR_GEN_AI_OUTPUT_MESSAGES] = _json(output_messages)
     if tool_definitions:
